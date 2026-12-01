@@ -89,23 +89,13 @@ class Receiver:
                 break
             
             reason = RDTSegment.validate(raw)
-            """ if reason is not None:
-                badSeq = int.from_bytes(raw[:4], "big") if len(raw) >= 4 else 0
-                if reason == "checksum":
-                    segment.traceCorrupt(badSeq)
-                if reason:
-                    segment.traceDrop(seg.seqNum, reason)
-                else:
-                    segment.traceDrop(badSeq, reason)
-                continue """
+            seg = RDTSegment.unpack(raw)
             if reason == "checksum":
                 segment.traceCorrupt(seg.ackNum if seg.isAck else seg.seqNum)
                 return
             if reason:
                 segment.traceDrop(seg.seqNum, reason)
                 return
-                
-            seg = RDTSegment.unpack(raw)
             if seg.isAck:
                 continue
 
