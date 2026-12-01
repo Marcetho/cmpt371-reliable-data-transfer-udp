@@ -31,7 +31,7 @@ FLAG_FIN = 0x2
 FLAG_RESERVED = 0xFC
 
 
-def checksum(data):
+def checksum(data) -> int:
     """Return the RFC 1071 Internet checksum of data, as an integer.
 
     You wrote this in project 2. Reuse that code.
@@ -44,7 +44,16 @@ def checksum(data):
     Running this over a whole datagram exactly as received, checksum field
     included, gives zero if and only if nothing changed in transit.
     """
-    raise NotImplementedError
+    if (len(data) % 2) == 1:    # Check if data has odd byte num
+        data += b'\x00'         # pad with single zero byte if odd
+
+    numWords = len(data) // 2   # number of 2-byte chunks (16-bit word) that can be formed from data, as int
+    total = sum(struct.unpack(f'!{numWords}H', data))   # sum each of the (numWords) 16-bit big-endian unsigned ints
+
+    while total >> 16:  # as long as there is an additional carryout bit (past the allocated 16),
+        total = (total >> 16) + (total & 0xFFFF) # fold excess carryout back into bottom 16 bits
+
+    return ~total & 0xFFFF # return one's complement as a 16 bit int
 
 
 class RDTSegment:
@@ -97,7 +106,15 @@ class RDTSegment:
         a damaged length field is a corruption, and the two are otherwise
         indistinguishable.
         """
-        raise NotImplementedError
+        # check reserved flag bits
+        # check length field
+        # checksum
+        chSum = (checksum(data) == 0) # if acceptable, the packet with its checksum will be 0
+        if (chSum):
+            return None # return None if valid, otherwise:
+        else:
+            return "checksum"
+        
 
     @property
     def isAck(self):
@@ -299,7 +316,16 @@ class RdtBuffer:
         Follow putNext: take the Condition, wait_for the state you need, change
         it, notify_all, release.
         """
-        raise NotImplementedError
+        with self.cv: # Acquire lock, once available
+            # Wait for there to be some segment in base until timeout expires, or if buffer is closed
+            hasBase = self.cv.wait_for(lambda: self.next - self.base > 0 or self.closed, timeout)
+            if not hasBase or self.closed:
+                return None
+            seg = self.slots[self.base % self.size] # get the segment at base
+            self.slots[self.base % self.size] = None # remove segment at base
+            self.base += 1 # advance base
+            self.cv.notify_all() # notify any waiting threads that might be waiting for an open slot
+            return seg # return segment at base
 
     def putSeqNum(self, seg, index):
         """Place a segment at a logical index that may be ahead of `base`.
