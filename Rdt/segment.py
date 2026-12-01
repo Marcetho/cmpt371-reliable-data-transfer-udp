@@ -106,14 +106,21 @@ class RDTSegment:
         a damaged length field is a corruption, and the two are otherwise
         indistinguishable.
         """
-        # check reserved flag bits
-        # check length field
         # checksum
         chSum = (checksum(data) == 0) # if acceptable, the packet with its checksum will be 0
-        if (chSum):
-            return None # return None if valid, otherwise:
-        else:
+        if (not chSum):
             return "checksum"
+        # get the header fields
+        seqNum, ackNum, flags, _value, rcvWin, length = struct.unpack(HEADER, data[:HEADER_LEN])
+        # check reserved flag bits
+        if (flags & 0b11111100): # return flags if any of the leftmost 6 flag bits are 1
+            return "flags"
+        # check length field
+        if (not length == len(data) - 16):
+            return "length"
+
+        #if all checks good, return None
+        return None
         
 
     @property
