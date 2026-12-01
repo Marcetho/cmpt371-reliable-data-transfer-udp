@@ -107,16 +107,17 @@ class RDTSegment:
         indistinguishable.
         """
         # checksum
-        chSum = (checksum(data) == 0) # if acceptable, the packet with its checksum will be 0
-        if (not chSum):
+        if (checksum(data) != 0): # if acceptable, the packet with its checksum will be 0
             return "checksum"
-        # get the header fields
+        # get the header fields, if there is enough data to form a header
+        if (len(data) < HEADER_LEN):
+            return "length"
         seqNum, ackNum, flags, _value, rcvWin, length = struct.unpack(HEADER, data[:HEADER_LEN])
-        # check reserved flag bits
-        if (flags & 0b11111100): # return flags if any of the leftmost 6 flag bits are 1
+        # check reserved flag bits, if any of the leftmost 6 flag bits are set to 1
+        if (flags & FLAG_RESERVED):
             return "flags"
         # check length field
-        if (not length == len(data) - 16):
+        if (length != len(data) - HEADER_LEN):
             return "length"
 
         #if all checks good, return None
