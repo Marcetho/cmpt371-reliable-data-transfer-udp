@@ -50,7 +50,12 @@ class Receiver:
         config.WINDOW until task 5 and segment.checkWindow(protocol) afterward.
         Go-Back-N never needs it: its receive window is one segment.
         """
-        raise NotImplementedError
+        self.sock = sock
+        self.channelAddr = channelAddr
+        self.protocol = protocol
+        self.buf = RdtBuffer(config.RCV_BUF)
+        self._thread = None
+
 
     def start(self):
         """Start the network thread.
@@ -68,7 +73,40 @@ class Receiver:
         flow control in task 3 exists to prevent. Keep the socket call and the
         delivery outside the buffer's Condition and it stays survivable.
         """
-        raise NotImplementedError
+        # keep _netloop in function to allow background thread to run
+        def _netLoop():
+            while True:
+                raw, _ = self.sock.recvfrom(65535)
+
+                # check checksum, flags, and length
+                if RDTSegment.validate(raw) is not None:
+                    continue
+
+                # Turn raw bytes into an RDTSegment and find the next expected seqNum
+                seg = RDTSegment.unpack(raw)
+                expected = self.buf.firstEmpty()
+
+                if seg.seqNum == segment.mask(expected):
+                    # In-order packet: store it in the buffer and send an ACK for it
+                    self.buf.putSeqNum(seg, expected)
+                    ack = RDTSegment(
+                        ackNum=segment.mask(expected),
+                        flags=segment.FLAG_ACK,
+                        rcvWin=self.buf.freeSlots(),
+                    )
+                    self.sock.sendto(ack.pack(), self.channelAddr)
+                elif expected > 0:
+                    # Out-of-order or duplicate: ignore it and re-ACK the last good packet
+                    ack = RDTSegment(
+                        ackNum=segment.mask(expected - 1),
+                        flags=segment.FLAG_ACK,
+                        rcvWin=self.buf.freeSlots(),
+                    )
+                    self.sock.sendto(ack.pack(), self.channelAddr)
+        # Start the loop on a background thread so start() returns right away
+        self._thread = threading.Thread(target=self._netLoop, daemon=True)
+        self._thread.start()
+
 
     def receive(self):
         """Return one segment's payload, in order, blocking until there is one.
@@ -77,7 +115,11 @@ class Receiver:
         has been handed over. Each segment must be returned exactly once, ever,
         however many times it arrives.
         """
-        raise NotImplementedError
+        seg = self.buf.getNext()
+        if seg is None:
+            return None
+        return seg.payload
+    
 
     def waitClosed(self):
         """Block until the connection has been taken down, and report whether
@@ -88,7 +130,9 @@ class Receiver:
         left to answer. Wait a bounded time, answer any further FIN, and only
         then return.
         """
-        raise NotImplementedError
+        if self._thread is not None:
+            self._thread.join()
+        return self._cleanClose
 
 
 # ============================================================================
