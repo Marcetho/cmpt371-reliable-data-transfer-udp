@@ -353,7 +353,15 @@ class RdtBuffer:
         rdtReceiver.py. Placing a segment at the wrong index is therefore not a
         local mistake: it delivers the file in the wrong order.
         """
-        raise NotImplementedError
+        with self.cv:
+            if not self.base <= index < self.base + self.size:
+                return False
+            if self.slots[index % self.size] is not None:
+                return False
+            self.slots[index % self.size] = seg
+            self.next = max(self.next, index + 1)
+            self.cv.notify_all()
+            return True
 
     def markAcked(self, index):
         """Flag the segment at `index`, then slide base past a run of acked slots.
@@ -374,7 +382,21 @@ class RdtBuffer:
         which is why one call can free several slots and wake an application
         thread that has been blocked in putNext.
         """
-        raise NotImplementedError
+        with self.cv:
+            if not self.base <= index < self.next:
+                return False
+            seg = self.slots[index % self.size]
+            if seg is None:
+                return False
+            seg.acked = True
+            while self.base < self.next:
+                s = self.slots[self.base % self.size]
+                if s is None or not s.acked:
+                    break
+                self.slots[self.base % self.size] = None
+                self.base += 1
+            self.cv.notify_all()
+            return True
 
 
 # ============================================================================
