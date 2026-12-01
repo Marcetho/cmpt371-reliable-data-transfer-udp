@@ -1,4 +1,5 @@
 # Name: Marcus Ho (301579076), Carol Yu (301426092), Yanhong Li (301609438)
+
 """The receiving half of the protocol: Go-Back-N and Selective Repeat.
 
 Go-Back-N keeps a receive window of one and buffers nothing. Selective Repeat
@@ -53,6 +54,7 @@ class Receiver:
         self.sock = sock
         self.channelAddr = channelAddr
         self.protocol = protocol
+
         self.buf = segment.RdtBuffer(config.RCV_BUF)
         self._thread = None
         self._cleanClose = False
@@ -74,42 +76,65 @@ class Receiver:
         flow control in task 3 exists to prevent. Keep the socket call and the
         delivery outside the buffer's Condition and it stays survivable.
         """
-
-        
-        # Start the loop on a background thread so start() returns right away
-        self._thread = threading.Thread(target=self._netLoop, daemon=False)
+        #self.sock.sendto(b"", self.channelAddr)
+        self._thread = threading.Thread(target=self._netLoop, daemon=True)
         self._thread.start()
 
     def _netLoop(self):
+
         while True:
             try:
-                raw, addr = self.sock.recvfrom(65535)
+                raw, _ = self.sock.recvfrom(65535)
             except OSError:
                 break
-    
             
+            reason = RDTSegment.validate(raw)
+            """ if reason is not None:
+                badSeq = int.from_bytes(raw[:4], "big") if len(raw) >= 4 else 0
+                if reason == "checksum":
+                    segment.traceCorrupt(badSeq)
+                if reason:
+                    segment.traceDrop(seg.seqNum, reason)
+                else:
+                    segment.traceDrop(badSeq, reason)
+                continue """
+            if reason == "checksum":
+                segment.traceCorrupt(seg.ackNum if seg.isAck else seg.seqNum)
+                return
+            if reason:
+                segment.traceDrop(seg.seqNum, reason)
+                return
+                
             seg = RDTSegment.unpack(raw)
+            if seg.isAck:
+                continue
+
             expected = self.buf.firstEmpty()
-    
+            segment.traceRecv(seg, self.buf.base, expected, self.buf.freeSlots())
+
             if seg.seqNum == segment.mask(expected):
-                # In-order packet: store it in the buffer and send an ACK for it
-                self.buf.putSeqNum(seg, expected)
-                ack = RDTSegment(
-                    ackNum=segment.mask(expected),
-                    flags=segment.FLAG_ACK,
-                    rcvWin=self.buf.freeSlots(),
-                )
-                self.sock.sendto(ack.pack(), self.channelAddr)
-            elif expected > 0:
-                    # Out-of-order or duplicate: ignore it and re-ACK the last good packet
-                ack = RDTSegment(
-                    ackNum=segment.mask(expected - 1),
-                    flags=segment.FLAG_ACK,
-                    rcvWin=self.buf.freeSlots(),
-                )
-                self.sock.sendto(ack.pack(), self.channelAddr) 
-
-
+                if self.buf.putSeqNum(seg, expected):
+                    win = self.buf.freeSlots()
+                    ack = RDTSegment(
+                        ackNum=segment.mask(expected),
+                        flags=segment.FLAG_ACK,
+                        rcvWin=win,
+                    )
+                    self.sock.sendto(ack.pack(), self.channelAddr)
+                    segment.traceSend(ack, self.buf.base, self.buf.firstEmpty(), win)
+                else:
+                    segment.traceDrop(seg.seqNum, "window")
+            else:
+                segment.traceDrop(seg.seqNum, "dup")
+                if expected > 0:
+                    win = self.buf.freeSlots()
+                    ack = RDTSegment(
+                        ackNum=segment.mask(expected - 1),
+                        flags=segment.FLAG_ACK,
+                        rcvWin=win,
+                    )
+                    self.sock.sendto(ack.pack(), self.channelAddr)
+                    segment.traceSend(ack, self.buf.base, self.buf.firstEmpty(), win)
 
     def receive(self):
         """Return one segment's payload, in order, blocking until there is one.
@@ -121,9 +146,9 @@ class Receiver:
         seg = self.buf.getNext()
         if seg is None:
             return None
+        segment.traceDeliver(seg.seqNum, seg.length)
         return seg.payload
-    
-    
+        
 
     def waitClosed(self):
         """Block until the connection has been taken down, and report whether
@@ -135,7 +160,7 @@ class Receiver:
         then return.
         """
         if self._thread is not None:
-           self._thread.join()
+            self._thread.join()
         return self._cleanClose
 
 
