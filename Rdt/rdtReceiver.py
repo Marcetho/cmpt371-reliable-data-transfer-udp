@@ -53,8 +53,9 @@ class Receiver:
         self.sock = sock
         self.channelAddr = channelAddr
         self.protocol = protocol
-        self.buf = RdtBuffer(config.RCV_BUF)
+        self.buf = segment.RdtBuffer(config.RCV_BUF)
         self._thread = None
+        self._cleanClose = False
 
 
     def start(self):
@@ -73,39 +74,41 @@ class Receiver:
         flow control in task 3 exists to prevent. Keep the socket call and the
         delivery outside the buffer's Condition and it stays survivable.
         """
-        # keep _netloop in function to allow background thread to run
-        def _netLoop():
-            while True:
-                raw, _ = self.sock.recvfrom(65535)
 
-                # check checksum, flags, and length
-                if RDTSegment.validate(raw) is not None:
-                    continue
-
-                # Turn raw bytes into an RDTSegment and find the next expected seqNum
-                seg = RDTSegment.unpack(raw)
-                expected = self.buf.firstEmpty()
-
-                if seg.seqNum == segment.mask(expected):
-                    # In-order packet: store it in the buffer and send an ACK for it
-                    self.buf.putSeqNum(seg, expected)
-                    ack = RDTSegment(
-                        ackNum=segment.mask(expected),
-                        flags=segment.FLAG_ACK,
-                        rcvWin=self.buf.freeSlots(),
-                    )
-                    self.sock.sendto(ack.pack(), self.channelAddr)
-                elif expected > 0:
-                    # Out-of-order or duplicate: ignore it and re-ACK the last good packet
-                    ack = RDTSegment(
-                        ackNum=segment.mask(expected - 1),
-                        flags=segment.FLAG_ACK,
-                        rcvWin=self.buf.freeSlots(),
-                    )
-                    self.sock.sendto(ack.pack(), self.channelAddr)
+        
         # Start the loop on a background thread so start() returns right away
-        self._thread = threading.Thread(target=self._netLoop, daemon=True)
+        self._thread = threading.Thread(target=self._netLoop, daemon=False)
         self._thread.start()
+
+    def _netLoop(self):
+        while True:
+            try:
+                raw, addr = self.sock.recvfrom(65535)
+            except OSError:
+                break
+    
+            
+            seg = RDTSegment.unpack(raw)
+            expected = self.buf.firstEmpty()
+    
+            if seg.seqNum == segment.mask(expected):
+                # In-order packet: store it in the buffer and send an ACK for it
+                self.buf.putSeqNum(seg, expected)
+                ack = RDTSegment(
+                    ackNum=segment.mask(expected),
+                    flags=segment.FLAG_ACK,
+                    rcvWin=self.buf.freeSlots(),
+                )
+                self.sock.sendto(ack.pack(), self.channelAddr)
+            elif expected > 0:
+                    # Out-of-order or duplicate: ignore it and re-ACK the last good packet
+                ack = RDTSegment(
+                    ackNum=segment.mask(expected - 1),
+                    flags=segment.FLAG_ACK,
+                    rcvWin=self.buf.freeSlots(),
+                )
+                self.sock.sendto(ack.pack(), self.channelAddr) 
+
 
 
     def receive(self):
@@ -120,6 +123,7 @@ class Receiver:
             return None
         return seg.payload
     
+    
 
     def waitClosed(self):
         """Block until the connection has been taken down, and report whether
@@ -131,7 +135,7 @@ class Receiver:
         then return.
         """
         if self._thread is not None:
-            self._thread.join()
+           self._thread.join()
         return self._cleanClose
 
 
