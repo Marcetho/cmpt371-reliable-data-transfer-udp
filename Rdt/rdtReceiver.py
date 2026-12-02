@@ -92,10 +92,10 @@ class Receiver:
             seg = RDTSegment.unpack(raw)
             if reason == "checksum":
                 segment.traceCorrupt(seg.ackNum if seg.isAck else seg.seqNum)
-                return
+                continue
             if reason:
                 segment.traceDrop(seg.seqNum, reason)
-                return
+                continue
             if seg.isAck:
                 continue
 
