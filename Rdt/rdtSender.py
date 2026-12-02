@@ -62,7 +62,22 @@ class Sender:
         Cancelling a timer is then an assignment. The value is config.RTO_INIT
         and it does not change; measuring the path is the bonus.
         """
-        raise NotImplementedError
+        self.sock = sock
+        self.channelAddr = channelAddr
+        self.protocol = protocol
+
+        self.window = config.WINDOW
+        self.buf = RdtBuffer(self.window)
+
+        self.lock = threading.Lock()
+        self.rcvWin = self.window
+        self.deadline = None
+
+        self.nextSeq = 0
+
+        self.running = True
+        self.failed = None
+        self.thread = None
 
     def start(self):
         """Start the network thread.
@@ -79,7 +94,74 @@ class Sender:
 
         Do the socket call outside the buffer's Condition, never inside it.
         """
-        raise NotImplementedError
+        self.sock.settimeout(0.005)
+        self.thread = threading.Thread(target=self._run, daemon=True)
+        self.thread.start()
+
+    def _win(self):
+        with self.lock:
+            return min(self.window, self.rcvWin)
+
+    def _transmit(self, seg):
+        base = self.buf.base
+        self.sock.sendto(seg.pack(), self.channelAddr)
+        segment.traceSend(seg, base, base + self.buf.outstanding(), self._win())
+
+    def _run(self):
+        while self.running:
+            try:
+                data, _ = self.sock.recvfrom(65535)
+            except socket.timeout:
+                data = None
+            except OSError:
+                break
+            if data:
+                self._handle(data)
+            self._checkTimer()
+
+    def _handle(self, data):
+        if len(data) < segment.HEADER_LEN:
+            return
+        seg = RDTSegment.unpack(data)
+        reason = RDTSegment.validate(data)
+        if reason == "checksum":
+            segment.traceCorrupt(seg.ackNum if seg.isAck else seg.seqNum)
+            return
+        if reason:
+            segment.traceDrop(seg.seqNum, reason)
+            return
+        if not seg.isAck:
+            return
+
+        base = self.buf.base
+        outstanding = self.buf.outstanding()
+        segment.traceRecv(seg, base, base + outstanding, self._win())
+
+        offset = (seg.ackNum - segment.mask(base)) % segment.space()
+        if offset >= outstanding:
+            return
+        for i in range(base, base + offset + 1):
+            self.buf.markAcked(i)
+
+        with self.lock:
+            if self.buf.outstanding() > 0:
+                self.deadline = time.monotonic() + config.RTO_INIT
+            else:
+                self.deadline = None
+
+    def _checkTimer(self):
+        now = time.monotonic()
+        with self.lock:
+            if self.deadline is None or now < self.deadline:
+                return
+            self.deadline = now + config.RTO_INIT
+        base = self.buf.base
+        end = base + self.buf.outstanding()
+        segment.traceTimeout(segment.mask(base), base, end)
+        for i in range(base, end):
+            seg = self.buf.get(i)
+            if seg is not None:
+                self._transmit(seg)
 
     def send(self, payload):
         """Hand one segment's worth of data to the protocol.
@@ -92,7 +174,18 @@ class Sender:
         reopen it, because there is nothing left to acknowledge. After
         config.PERSIST seconds, transmit anyway.
         """
-        raise NotImplementedError
+        if not self.running:
+            return False
+        seg = RDTSegment(seqNum=segment.mask(self.nextSeq), flags=0,
+                         length=len(payload), payload=payload)
+        if not self.buf.putNext(seg):
+            return False
+        self.nextSeq += 1
+        self._transmit(seg)
+        with self.lock:
+            if self.deadline is None:
+                self.deadline = time.monotonic() + config.RTO_INIT
+        return True
 
     def close(self):
         """Wait for every segment to be acknowledged, then take the connection

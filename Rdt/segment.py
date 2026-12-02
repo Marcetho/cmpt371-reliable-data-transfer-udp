@@ -31,7 +31,7 @@ FLAG_FIN = 0x2
 FLAG_RESERVED = 0xFC
 
 
-def checksum(data):
+def checksum(data) -> int:
     """Return the RFC 1071 Internet checksum of data, as an integer.
 
     You wrote this in project 2. Reuse that code.
@@ -44,7 +44,16 @@ def checksum(data):
     Running this over a whole datagram exactly as received, checksum field
     included, gives zero if and only if nothing changed in transit.
     """
-    raise NotImplementedError
+    if (len(data) % 2) == 1:    # Check if data has odd byte num
+        data += b'\x00'         # pad with single zero byte if odd
+
+    numWords = len(data) // 2   # number of 2-byte chunks (16-bit word) that can be formed from data, as int
+    total = sum(struct.unpack(f'!{numWords}H', data))   # sum each of the (numWords) 16-bit big-endian unsigned ints
+
+    while total >> 16:  # as long as there is an additional carryout bit (past the allocated 16),
+        total = (total >> 16) + (total & 0xFFFF) # fold excess carryout back into bottom 16 bits
+
+    return ~total & 0xFFFF # return one's complement as a 16 bit int
 
 
 class RDTSegment:
@@ -97,7 +106,23 @@ class RDTSegment:
         a damaged length field is a corruption, and the two are otherwise
         indistinguishable.
         """
-        raise NotImplementedError
+        # checksum
+        if (checksum(data) != 0): # if acceptable, the packet with its checksum will be 0
+            return "checksum"
+        # get the header fields, if there is enough data to form a header
+        if (len(data) < HEADER_LEN):
+            return "length"
+        seqNum, ackNum, flags, _value, rcvWin, length = struct.unpack(HEADER, data[:HEADER_LEN])
+        # check reserved flag bits, if any of the leftmost 6 flag bits are set to 1
+        if (flags & FLAG_RESERVED):
+            return "flags"
+        # check length field
+        if (length != len(data) - HEADER_LEN):
+            return "length"
+
+        #if all checks good, return None
+        return None
+        
 
     @property
     def isAck(self):
@@ -299,7 +324,16 @@ class RdtBuffer:
         Follow putNext: take the Condition, wait_for the state you need, change
         it, notify_all, release.
         """
-        raise NotImplementedError
+        with self.cv: # Acquire lock, once available
+            # Wait for there to be some segment in base until timeout expires, or if buffer is closed
+            hasBase = self.cv.wait_for(lambda: self.next - self.base > 0 or self.closed, timeout)
+            if not hasBase or self.closed:
+                return None
+            seg = self.slots[self.base % self.size] # get the segment at base
+            self.slots[self.base % self.size] = None # remove segment at base
+            self.base += 1 # advance base
+            self.cv.notify_all() # notify any waiting threads that might be waiting for an open slot
+            return seg # return segment at base
 
     def putSeqNum(self, seg, index):
         """Place a segment at a logical index that may be ahead of `base`.
@@ -320,7 +354,15 @@ class RdtBuffer:
         rdtReceiver.py. Placing a segment at the wrong index is therefore not a
         local mistake: it delivers the file in the wrong order.
         """
-        raise NotImplementedError
+        with self.cv:
+            if not self.base <= index < self.base + self.size:
+                return False
+            if self.slots[index % self.size] is not None:
+                return False
+            self.slots[index % self.size] = seg
+            self.next = max(self.next, index + 1)
+            self.cv.notify_all()
+            return True
 
     def markAcked(self, index):
         """Flag the segment at `index`, then slide base past a run of acked slots.
@@ -341,7 +383,21 @@ class RdtBuffer:
         which is why one call can free several slots and wake an application
         thread that has been blocked in putNext.
         """
-        raise NotImplementedError
+        with self.cv:
+            if not self.base <= index < self.next:
+                return False
+            seg = self.slots[index % self.size]
+            if seg is None:
+                return False
+            seg.acked = True
+            while self.base < self.next:
+                s = self.slots[self.base % self.size]
+                if s is None or not s.acked:
+                    break
+                self.slots[self.base % self.size] = None
+                self.base += 1
+            self.cv.notify_all()
+            return True
 
 
 # ============================================================================
