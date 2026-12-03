@@ -114,8 +114,16 @@ class Receiver:
                     segment.traceSend(ack, self.buf.base, self.buf.firstEmpty(), win)
                 else:
                     segment.traceDrop(seg.seqNum, "window")
+                    win = self.buf.freeSlots()
+                    ack = RDTSegment(
+                        ackNum=segment.mask(expected - 1),
+                        flags=segment.FLAG_ACK,
+                        rcvWin=win,
+                    )
+                    self.sock.sendto(ack.pack(), self.channelAddr)
+                    segment.traceSend(ack, self.buf.base, self.buf.firstEmpty(), win)
             else:
-                segment.traceDrop(seg.seqNum, "dup")
+                segment.traceDrop(seg.seqNum, "window")
                 if expected > 0:
                     win = self.buf.freeSlots()
                     ack = RDTSegment(
