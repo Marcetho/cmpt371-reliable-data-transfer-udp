@@ -138,6 +138,8 @@ class Sender:
         ack = seg.ackNum
         segment.traceRecv(seg, base, base + outstanding, self._win()) # report received ACK to trace
 
+        self.buf.setLimit(min(self.window, seg.rcvWin)) # update send window based on each ACK's advertised receive window
+
         offset = (ack - segment.mask(base)) % segment.space() # get forward distance from base to latest ACK index
         if offset >= outstanding:                       # if latest ACK index is beyond window, or an already ACKed segment, ignore and return
             return
@@ -179,8 +181,11 @@ class Sender:
             return False
         seg = RDTSegment(seqNum=segment.mask(self.nextSeq), flags=0,    # create segment with the payload
                          length=len(payload), payload=payload)
-        if not self.buf.putNext(seg):                                   # attempt to place segment into window, block while full
-            return False                                                # if timeout or disconnected while blocking (failed transfer), return false
+        if not self.buf.putNext(seg, config.PERSIST):                   # attempt to place segment into window, block while full
+            if not self.buf.closed and self.buf.outstanding() == 0:     # if timedout with window full, and nothing outstanding  
+                self.buf.putNext(seg, config.PERSIST, True)             # call putNext again with force = True
+            else: 
+                return False                                            # otherwise, return false if failed transfer (disconnected)
         self.nextSeq += 1
         self._transmit(seg)                                             # otherwise, advance nextSeq and transmit segment
         with self.lock:
