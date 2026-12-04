@@ -76,15 +76,23 @@ class Receiver:
         flow control in task 3 exists to prevent. Keep the socket call and the
         delivery outside the buffer's Condition and it stays survivable.
         """
-        #self.sock.sendto(b"", self.channelAddr)
+        
         self._thread = threading.Thread(target=self._netLoop, daemon=True)
         self._thread.start()
 
     def _netLoop(self):
+        finDeadline = None
+        lingerWait = min(2.0, 2 * config.RTO_INIT)
 
         while True:
+
+            if finDeadline is not None and time.monotonic() >= finDeadline:
+                break
+
             try:
                 raw, _ = self.sock.recvfrom(65535)
+            except socket.timeout:
+                continue
             except OSError:
                 break
             
@@ -102,7 +110,36 @@ class Receiver:
             expected = self.buf.firstEmpty()
             segment.traceRecv(seg, self.buf.base, expected, self.buf.freeSlots())
 
+            if finDeadline is not None:
+                if seg.isFin:
+                    win = self.buf.freeSlots()
+                    finAck = RDTSegment(
+                        ackNum=segment.mask(expected),
+                        flags= segment.FLAG_FIN | segment.FLAG_ACK,
+                        rcvWin=win,
+                    )
+                    self.sock.sendto(finAck.pack(), self.channelAddr)
+                    segment.traceSend(finAck, self.buf.base, self.buf.firstEmpty(), win)
+                continue
+
+ 
             if seg.seqNum == segment.mask(expected):
+                # First in-order FIN arrives
+                if seg.isFin:
+                    win = self.buf.freeSlots()
+                    finAck = RDTSegment(
+                        ackNum=seg.seqNum,
+                        flags=segment.FLAG_FIN | segment.FLAG_ACK,
+                        rcvWin=win,
+                    )
+                    self.sock.sendto(finAck.pack(), self.channelAddr)
+                    segment.traceSend(finAck, self.buf.base, self.buf.firstEmpty(), win)
+                    self._cleanClose = True
+                    self.buf.close()
+                    finDeadline = time.monotonic() + lingerWait
+                    self.sock.settimeout(0.05)
+                    continue
+
                 if self.buf.putSeqNum(seg, expected):
                     win = self.buf.freeSlots()
                     ack = RDTSegment(
@@ -157,9 +194,10 @@ class Receiver:
         left to answer. Wait a bounded time, answer any further FIN, and only
         then return.
         """
-        if self._thread is not None:
-            self._thread.join()
-        return self._cleanClose
+        if not self._cleanClose:
+            return False
+        self._thread.join()
+        return True
 
 
 # ============================================================================
