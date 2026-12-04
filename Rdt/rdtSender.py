@@ -77,6 +77,9 @@ class Sender:
         self.running = True
         self.failed = None
         self.thread = None
+        self.retries = 0              # timeouts in a row with no ACK
+        self.MAX_RETRIES = 20         # give up after this many
+
 
     def start(self):
         """Start the network thread.
@@ -131,6 +134,8 @@ class Sender:
             return
         if not seg.isAck:                               # do not proceed if datagram is not an ACK from the receiver
             return
+        with self.lock:
+            self.retries = 0                            # receiver is alive
 
         base = self.buf.base                            # get index of send window base, and number of in-flight segments
         outstanding = self.buf.outstanding()
@@ -158,13 +163,20 @@ class Sender:
     def _checkTimer(self):
         now = time.monotonic()
         with self.lock:
-            if self.deadline is None or now < self.deadline: # if the deadline has not passed, return
+            if self.deadline is None or now < self.deadline:
                 return
-            self.deadline = now + config.RTO_INIT            # if the deadline has passed, refresh it and proceed
+            self.deadline = now + config.RTO_INIT
+            self.retries += 1                           # one more timeout in a row
+            giveUp = self.retries > self.MAX_RETRIES
+        if giveUp:                                      # receiver seems gone
+            self.failed = "no ACK after %d timeouts" % self.MAX_RETRIES
+            self.running = False                        # stop network thread
+            self.buf.close()                            # wake up send() / close()
+            return
         base = self.buf.base
-        end = base + self.buf.outstanding()                 # get logical index of last in-flight (lost) segment
+        end = base + self.buf.outstanding()
         segment.traceTimeout(segment.mask(base), base, end)
-        for i in range(base, end):                      # retransmit all timedout segments
+        for i in range(base, end):                      # resend [base, next)
             seg = self.buf.get(i)
             if seg is not None:
                 self._transmit(seg)
@@ -184,11 +196,12 @@ class Sender:
             return False
         seg = RDTSegment(seqNum=segment.mask(self.nextSeq), flags=0,    # create segment with the payload
                          length=len(payload), payload=payload)
-        if not self.buf.putNext(seg, config.PERSIST):                   # attempt to place segment into window, block while full
-            if not self.buf.closed and self.buf.outstanding() == 0:     # if timedout with window full, and nothing outstanding  
-                self.buf.putNext(seg, config.PERSIST, True)             # call putNext again with force = True
-            else: 
-                return False                                            # otherwise, return false if failed transfer (disconnected)
+        while not self.buf.putNext(seg, config.PERSIST):    # wait for room
+            if self.buf.closed:                             # transfer failed
+                return False
+            if self.buf.outstanding() == 0:                 # window 0, nothing in flight
+                self.buf.putNext(seg, force=True)           # send a probe anyway
+                break
         self.nextSeq += 1
         self._transmit(seg)                                             # otherwise, advance nextSeq and transmit segment
         with self.lock:
@@ -202,7 +215,28 @@ class Sender:
         has been acknowledged. Return False if the connection could not be
         closed. Must return within a bounded time in either case.
         """
-        raise NotImplementedError
+        while self.buf.outstanding() > 0:               # wait until all data is ACKed
+            if self.buf.closed:                         # gave up during transfer
+                self.running = False
+                return False
+            time.sleep(0.01)
+
+        fin = RDTSegment(seqNum=segment.mask(self.nextSeq), flags=segment.FLAG_FIN)
+        self.buf.putNext(fin, force=True)               # FIN goes in the window too
+        self.nextSeq += 1
+        self._transmit(fin)
+        with self.lock:
+            self.deadline = time.monotonic() + config.RTO_INIT   # same timer as data
+
+        while self.buf.outstanding() > 0:               # wait for FIN|ACK
+            if self.buf.closed:                         # FIN never ACKed
+                self.running = False
+                return False
+            time.sleep(0.01)
+
+        self.running = False                            # stop network thread
+        self.thread.join(1)
+        return True
 
 
 # ============================================================================
