@@ -70,7 +70,6 @@ class Sender:
         self.buf = RdtBuffer(self.window)
 
         self.lock = threading.Lock()
-        self.rcvWin = self.window
         self.deadline = None
 
         self.nextSeq = 0
@@ -100,7 +99,7 @@ class Sender:
 
     def _win(self):
         with self.lock:
-            return min(self.window, self.rcvWin)
+            return min(self.window, self.buf.limit)
 
     def _transmit(self, seg):
         base = self.buf.base
@@ -136,14 +135,18 @@ class Sender:
         base = self.buf.base                            # get index of send window base, and number of in-flight segments
         outstanding = self.buf.outstanding()
         ack = seg.ackNum
+        inWin =  False
+
+        if (segment.inWindow(ack, base, outstanding)): # if latest ACK is not beyond the window, or an already ACKed segment
+            inWin = True
+            self.buf.setLimit(min(self.window, seg.rcvWin)) # update send window based on each ACK's advertised receive window
+        
         segment.traceRecv(seg, base, base + outstanding, self._win()) # report received ACK to trace
-
-        self.buf.setLimit(min(self.window, seg.rcvWin)) # update send window based on each ACK's advertised receive window
-
-        offset = (ack - segment.mask(base)) % segment.space() # get forward distance from base to latest ACK index
-        if offset >= outstanding:                       # if latest ACK index is beyond window, or an already ACKed segment, ignore and return
+        
+        if not inWin: # ignore out of order or duplicate acks
             return
-        for i in range(base, base + offset + 1):        # otherwise, flag all the segments as ACKed from base up to the latest ACK
+        
+        for i in range(base, ack + 1):        # otherwise, flag all the segments as ACKed from base up to the latest ACK
             self.buf.markAcked(i)                       # afterwards, base is ackNum + 1
 
         with self.lock:
