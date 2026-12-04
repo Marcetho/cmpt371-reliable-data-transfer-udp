@@ -165,7 +165,10 @@ def inWindow(x, base, n):
     space. Comparing sequence numbers with < instead gives the right answer
     only while the space is large enough never to wrap.
     """
-    raise NotImplementedError
+    offset = (x - mask(base)) % space()   # get forward distance from base to x
+    if offset < n:                       # if x is within window, return true
+        return True
+    return False
 
 
 def windowLimit(protocol):
