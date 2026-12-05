@@ -401,6 +401,26 @@ class RdtBuffer:
                 self.base += 1
             self.cv.notify_all()
             return True
+        
+    def setTimer(self, index, time):
+        """Set the timer at for the segment at `index` to `time`"""
+        with self.cv:
+            if not self.base <= index < self.next:
+                return
+            seg = self.slots[index % self.size]
+            if seg is None:
+                return
+            seg.deadline = time
+
+    def getTimer(self, index):
+        """Get the timer at for the segment at `index`"""
+        with self.cv:
+            if not self.base <= index < self.next:
+                return False
+            seg = self.slots[index % self.size]
+            if seg is None:
+                return False
+            return seg.deadline
 
 
 # ============================================================================

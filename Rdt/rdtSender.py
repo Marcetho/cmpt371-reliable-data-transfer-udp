@@ -66,7 +66,7 @@ class Sender:
         self.channelAddr = channelAddr
         self.protocol = protocol
 
-        self.window = config.WINDOW
+        self.window = segment.checkWindow(protocol)
         self.buf = RdtBuffer(self.window)
 
         self.lock = threading.Lock()
@@ -79,6 +79,7 @@ class Sender:
         self.thread = None
         self.retries = 0              # timeouts in a row with no ACK
         self.MAX_RETRIES = 20         # give up after this many
+        self.unAcked = []           # indices of all currently in-flight, unACKed segments (for selective repeat)
 
 
     def start(self):
@@ -142,44 +143,74 @@ class Sender:
         ack = seg.ackNum
         inWin =  False
 
-        if (segment.inWindow(ack, base, outstanding)): # if latest ACK is not beyond the window, or an already ACKed segment
+        if (segment.inWindow(ack, base, outstanding)): # if latest ACK is inside the window
             inWin = True
             self.buf.setLimit(min(self.window, seg.rcvWin)) # update send window based on each ACK's advertised receive window
         
         segment.traceRecv(seg, base, base + outstanding, self._win()) # report received ACK to trace
         
-        if not inWin: # ignore out of order or duplicate acks
+        if not inWin: # ignore out-of-window acks
             return
         
-        for i in range(base, ack + 1):        # otherwise, flag all the segments as ACKed from base up to the latest ACK
-            self.buf.markAcked(i)                       # afterwards, base is ackNum + 1
+        if self.protocol == "sr":                           # for Selective Repeat
+            self.buf.markAcked(ack)                         # ACK only the received segment, and if ack is current base, advance base to lowest unACKed index
+                                                            # ACKed segments are cleared from the buffer, therby stopping their timers
+            with self.lock:
+                self.unAcked.remove(ack)                    # stop tracking this seq number timer
 
-        with self.lock:
-            if self.buf.outstanding() > 0:              # if there are still in-flight packets, restart the timer for oldest segment        
-                self.deadline = time.monotonic() + config.RTO_INIT
-            else:
-                self.deadline = None                    # stop the timer when the window empties
+        else:                                               # for Go-Back-N
+            for i in range(base, ack + 1):                  # flag all the segments as ACKed from base up to the latest ACK
+                self.buf.markAcked(i)                       # afterwards, base is ackNum + 1
+
+            with self.lock:
+                if self.buf.outstanding() > 0:              # if there are still in-flight packets, restart the timer for oldest segment        
+                    self.deadline = time.monotonic() + config.RTO_INIT
+                else:
+                    self.deadline = None                    # stop the timer when the window empties
+            
 
     def _checkTimer(self):
         now = time.monotonic()
-        with self.lock:
-            if self.deadline is None or now < self.deadline:
+        if self.protocol == "sr":                           # for selective repeat
+            with self.lock:                                 # use lock to get access to retries, and unAcked
+                for i in self.unAcked:                      # check the timers of each unAcked segment                           
+                    deadline = self.buf.getTimer(i)
+                    seg = self.buf.get(i)
+                    if deadline is not None and seg is not None and (now >= deadline):       # for any expired timers
+                        self.buf.setTimer(i, now + config.RTO_INIT) # restart individual timers
+                        self.retries += 1                           # one more timeout in a row
+                        giveUp = self.retries > self.MAX_RETRIES
+                        if giveUp:                                      # receiver seems gone
+                            self.failed = "no ACK after %d timeouts" % self.MAX_RETRIES
+                            self.running = False                        # stop network thread
+                            self.buf.close()                            # wake up send() / close()
+                            return
+                        base = self.buf.base
+                        end = base + self.buf.outstanding()
+                        segment.traceTimeout(segment.mask(i), base, end) # report timeout
+
+                        self._transmit(seg)                 # resend only the timedout unacked segments
+
+        else:                                               # for go-back-N
+            with self.lock:
+                if self.deadline is None or now < self.deadline:
+                    return
+                self.deadline = now + config.RTO_INIT
+                self.retries += 1                           # one more timeout in a row
+                giveUp = self.retries > self.MAX_RETRIES
+            if giveUp:                                      # receiver seems gone
+                self.failed = "no ACK after %d timeouts" % self.MAX_RETRIES
+                self.running = False                        # stop network thread
+                self.buf.close()                            # wake up send() / close()
                 return
-            self.deadline = now + config.RTO_INIT
-            self.retries += 1                           # one more timeout in a row
-            giveUp = self.retries > self.MAX_RETRIES
-        if giveUp:                                      # receiver seems gone
-            self.failed = "no ACK after %d timeouts" % self.MAX_RETRIES
-            self.running = False                        # stop network thread
-            self.buf.close()                            # wake up send() / close()
-            return
-        base = self.buf.base
-        end = base + self.buf.outstanding()
-        segment.traceTimeout(segment.mask(base), base, end)
-        for i in range(base, end):                      # resend [base, next)
-            seg = self.buf.get(i)
-            if seg is not None:
-                self._transmit(seg)
+            base = self.buf.base
+            end = base + self.buf.outstanding()
+            segment.traceTimeout(segment.mask(base), base, end)
+            for i in range(base, end):                      # resend [base, next)
+                seg = self.buf.get(i)
+                if seg is not None:
+                    self._transmit(seg)
+        
 
     def send(self, payload):
         """Hand one segment's worth of data to the protocol.
@@ -202,11 +233,21 @@ class Sender:
             if self.buf.outstanding() == 0:                 # window 0, nothing in flight
                 self.buf.putNext(seg, force=True)           # send a probe anyway
                 break
-        self.nextSeq += 1
-        self._transmit(seg)                                             # otherwise, advance nextSeq and transmit segment
-        with self.lock:
-            if self.deadline is None:                                   # if the window was previously empty (no active timer), start one
-                self.deadline = time.monotonic() + config.RTO_INIT
+        
+        self._transmit(seg) 
+        self.nextSeq += 1                                    # advance nextSeq
+        
+        with self.lock:                                     # update timers
+            if self.protocol == "sr":                       # selective repeat
+                now = time.monotonic()    
+                self.buf.setTimer(seg.seqNum, now + config.RTO_INIT)    # set individual timer 
+                self.unAcked.append(seg.seqNum)                         # track this transmission as a new unAcked in-flight segment
+                
+            else:                                           # go-back-N
+                if self.deadline is None:                                # if the window was previously empty (no active timer), start one
+                    self.deadline = time.monotonic() + config.RTO_INIT
+            
+                               
         return True
 
     def close(self):
@@ -225,8 +266,13 @@ class Sender:
         self.buf.putNext(fin, force=True)               # FIN goes in the window too
         self.nextSeq += 1
         self._transmit(fin)
-        with self.lock:
-            self.deadline = time.monotonic() + config.RTO_INIT   # same timer as data
+        with self.lock: # same timer as data
+            if self.protocol == "sr":
+                now = time.monotonic()    
+                self.buf.setTimer(fin.seqNum, now + config.RTO_INIT)    # set individual timer 
+                self.unAcked.append(fin.seqNum) 
+            else:
+                self.deadline = time.monotonic() + config.RTO_INIT   
 
         while self.buf.outstanding() > 0:               # wait for FIN|ACK
             if self.buf.closed:                         # FIN never ACKed
