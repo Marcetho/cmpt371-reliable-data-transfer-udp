@@ -56,6 +56,7 @@ class Receiver:
         self.protocol = protocol
 
         self.buf = segment.RdtBuffer(config.RCV_BUF)
+        self.winSize = segment.checkWindow(protocol)
         self._thread = None
         self._cleanClose = False
 
@@ -107,14 +108,14 @@ class Receiver:
             if seg.isAck:
                 continue
 
-            expected = self.buf.firstEmpty()
-            segment.traceRecv(seg, self.buf.base, expected, self.buf.freeSlots())
+            rcvBase = self.buf.firstEmpty()
+            segment.traceRecv(seg, self.buf.base, rcvBase, self.buf.freeSlots())
 
             if finDeadline is not None:
                 if seg.isFin:
                     win = self.buf.freeSlots()
                     finAck = RDTSegment(
-                        ackNum=segment.mask(expected),
+                        ackNum=segment.mask(rcvBase),
                         flags= segment.FLAG_FIN | segment.FLAG_ACK,
                         rcvWin=win,
                     )
@@ -122,54 +123,111 @@ class Receiver:
                     segment.traceSend(finAck, self.buf.base, self.buf.firstEmpty(), win)
                 continue
 
- 
-            if seg.seqNum == segment.mask(expected):
-                # First in-order FIN arrives
-                if seg.isFin:
-                    win = self.buf.freeSlots()
-                    finAck = RDTSegment(
-                        ackNum=seg.seqNum,
-                        flags=segment.FLAG_FIN | segment.FLAG_ACK,
-                        rcvWin=win,
-                    )
-                    self.sock.sendto(finAck.pack(), self.channelAddr)
-                    segment.traceSend(finAck, self.buf.base, self.buf.firstEmpty(), win)
-                    self._cleanClose = True
-                    self.buf.close()
-                    finDeadline = time.monotonic() + lingerWait
-                    self.sock.settimeout(0.05)
-                    continue
+            if self.protocol == "gbn":
+                if seg.seqNum == segment.mask(rcvBase):
+                    # First in-order FIN arrives
+                    if seg.isFin:
+                        win = self.buf.freeSlots()
+                        finAck = RDTSegment(
+                            ackNum=seg.seqNum,
+                            flags=segment.FLAG_FIN | segment.FLAG_ACK,
+                            rcvWin=win,
+                        )
+                        self.sock.sendto(finAck.pack(), self.channelAddr)
+                        segment.traceSend(finAck, self.buf.base, self.buf.firstEmpty(), win)
+                        self._cleanClose = True
+                        self.buf.close()
+                        finDeadline = time.monotonic() + lingerWait
+                        self.sock.settimeout(0.05)
+                        continue
 
-                if self.buf.putSeqNum(seg, expected):
-                    win = self.buf.freeSlots()
-                    ack = RDTSegment(
-                        ackNum=segment.mask(expected),
-                        flags=segment.FLAG_ACK,
-                        rcvWin=win,
-                    )
-                    self.sock.sendto(ack.pack(), self.channelAddr)
-                    segment.traceSend(ack, self.buf.base, self.buf.firstEmpty(), win)
+                    if self.buf.putSeqNum(seg, rcvBase):
+                        win = self.buf.freeSlots()
+                        ack = RDTSegment(
+                            ackNum=segment.mask(rcvBase),
+                            flags=segment.FLAG_ACK,
+                            rcvWin=win,
+                        )
+                        self.sock.sendto(ack.pack(), self.channelAddr)
+                        segment.traceSend(ack, self.buf.base, self.buf.firstEmpty(), win)
+                    else:
+                        segment.traceDrop(seg.seqNum, "window")
+                        win = self.buf.freeSlots()
+                        ack = RDTSegment(
+                            ackNum=segment.mask(rcvBase - 1),
+                            flags=segment.FLAG_ACK,
+                            rcvWin=win,
+                        )
+                        self.sock.sendto(ack.pack(), self.channelAddr)
+                        segment.traceSend(ack, self.buf.base, self.buf.firstEmpty(), win)
                 else:
                     segment.traceDrop(seg.seqNum, "window")
-                    win = self.buf.freeSlots()
-                    ack = RDTSegment(
-                        ackNum=segment.mask(expected - 1),
+                    if rcvBase > 0:
+                        win = self.buf.freeSlots()
+                        ack = RDTSegment(
+                            ackNum=segment.mask(rcvBase - 1),
+                            flags=segment.FLAG_ACK,
+                            rcvWin=win,
+                        )
+                        self.sock.sendto(ack.pack(), self.channelAddr)
+                        segment.traceSend(ack, self.buf.base, self.buf.firstEmpty(), win)
+            
+            #Selective Repeat
+            elif self.protocol == "sr": 
+                prevBase = max(0, rcvBase - self.winSize) # start of the already delivered window
+                prevWidth = rcvBase - prevBase            # number of segments in that window
+
+                # Inside current receiver window [rcvBase, rcvBase + N)
+                if segment.inWindow(seg.seqNum, rcvBase, self.winSize):
+                    offset = (seg.seqNum - segment.mask(rcvBase)) % segment.space()
+                    idx = rcvBase + offset
+                    # Only close connection once all prior segments have arrived
+                    if seg.isFin:
+                        if idx == rcvBase:
+                            win = self.buf.freeSlots()
+                            finAck = RDTSegment(
+                                ackNum=seg.seqNum,
+                                flags=segment.FLAG_FIN | segment.FLAG_ACK,
+                                rcvWin=win,
+                            )
+                            self.sock.sendto(finAck.pack(), self.channelAddr)
+                            segment.traceSend(finAck, self.buf.base, self.buf.firstEmpty(), win)
+                            self._cleanClose = True
+                            self.buf.close()
+                            finDeadline = time.monotonic() + lingerWait
+                            self.sock.settimeout(0.05)
+                        continue
+                    # Store segment if not already buffered and acknowledge it individually
+                    if self.buf.putSeqNum(seg, idx):
+                        win = self.buf.freeSlots()
+                        ack = RDTSegment(
+                            ackNum=seg.seqNum,
+                            flags=segment.FLAG_ACK,
+                            rcvWin=win,
+                        )
+                        self.sock.sendto(ack.pack(), self.channelAddr)
+                        segment.traceSend(ack, self.buf.base, self.buf.firstEmpty(), win)
+                
+                # Inside previous window [rcvBase - N, rcvBase)
+                elif prevWidth > 0 and segment.inWindow(seg.seqNum, prevBase, prevWidth):
+                    segment.traceDrop(seg.seqNum, "dup") # log DROP with reason=dup
+                    win = self.buf.freeSlots()           # get available buffer slots
+                    ack = RDTSegment(                    # build ACK to acknowlege it again
+                        ackNum=seg.seqNum,
                         flags=segment.FLAG_ACK,
                         rcvWin=win,
                     )
-                    self.sock.sendto(ack.pack(), self.channelAddr)
-                    segment.traceSend(ack, self.buf.base, self.buf.firstEmpty(), win)
-            else:
-                segment.traceDrop(seg.seqNum, "window")
-                if expected > 0:
-                    win = self.buf.freeSlots()
-                    ack = RDTSegment(
-                        ackNum=segment.mask(expected - 1),
-                        flags=segment.FLAG_ACK,
-                        rcvWin=win,
-                    )
-                    self.sock.sendto(ack.pack(), self.channelAddr)
-                    segment.traceSend(ack, self.buf.base, self.buf.firstEmpty(), win)
+                    self.sock.sendto(ack.pack(), self.channelAddr) #resend ACK to sender
+                    segment.traceSend(ack, self.buf.base, self.buf.firstEmpty(), win) # log SEND for the re-ACK
+                
+                # Outside both windows
+                else:
+                    pass # discard silently
+                
+                            
+
+
+
 
     def receive(self):
         """Return one segment's payload, in order, blocking until there is one.
