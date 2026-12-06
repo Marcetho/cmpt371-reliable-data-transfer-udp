@@ -178,7 +178,9 @@ def windowLimit(protocol):
     and the other needs half of it. Work out which, and why, before you write
     this: the reason is a question you will be asked.
     """
-    raise NotImplementedError
+    if protocol == "sr":
+        return space() // 2      # SR: half the space
+    return space() - 1           # GBN: one short of the space
 
 
 # --- GIVEN WINDOW CHECK - do not modify ---
@@ -328,9 +330,9 @@ class RdtBuffer:
         it, notify_all, release.
         """
         with self.cv: # Acquire lock, once available
-            # Wait for there to be some segment in base until timeout expires, or if buffer is closed
-            hasBase = self.cv.wait_for(lambda: self.next - self.base > 0 or self.closed, timeout)
-            if not hasBase or self.closed:
+            ready = lambda: self.slots[self.base % self.size] is not None   # base slot has data
+            self.cv.wait_for(lambda: ready() or self.closed, timeout)
+            if not ready():                         # closed or timed out, nothing to read
                 return None
             seg = self.slots[self.base % self.size] # get the segment at base
             self.slots[self.base % self.size] = None # remove segment at base
