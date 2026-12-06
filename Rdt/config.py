@@ -15,7 +15,7 @@ numbers are merely meaningless.
 MSS = 100  # payload octets in one data segment
 WINDOW = 4  # N, the protocol window, in SEGMENTS
 RCV_BUF = 8  # receiver buffer capacity, in SEGMENTS
-SEQ_BITS = 16  # the sequence space has 2 ** SEQ_BITS values
+SEQ_BITS = 4  # the sequence space has 2 ** SEQ_BITS values
 
 # The retransmission timeout is fixed. It is deliberately longer than the round
 # trip on every profile and shorter than a stalled transfer: 150 ms against a

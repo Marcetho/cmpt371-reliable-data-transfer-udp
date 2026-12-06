@@ -55,8 +55,9 @@ class Receiver:
         self.channelAddr = channelAddr
         self.protocol = protocol
 
-        self.buf = segment.RdtBuffer(config.RCV_BUF)
         self.winSize = segment.checkWindow(protocol)
+        self.buf = RdtBuffer(self.winSize)
+        
         self._thread = None
         self._cleanClose = False
 
@@ -224,11 +225,6 @@ class Receiver:
                 else:
                     pass # discard silently
                 
-                            
-
-
-
-
     def receive(self):
         """Return one segment's payload, in order, blocking until there is one.
 

@@ -317,6 +317,12 @@ class RdtBuffer:
 
     # --- END GIVEN BUFFER METHODS ---
 
+    def getWrap(self, index):
+        """The segment held at that logical index, or None. Like get(), but accounts for sequence number wraparound."""
+        with self.cv:
+            if not inWindow(index, self.base, self.size):
+                return None
+            return self.slots[index % self.size]
 
     def getNext(self, timeout=None):
         """Remove and return the segment at `base`, blocking until there is one.
@@ -389,13 +395,14 @@ class RdtBuffer:
         thread that has been blocked in putNext.
         """
         with self.cv:
-            if not self.base <= index < self.next:
+            if not inWindow(index, self.base, self.size):
                 return False
             seg = self.slots[index % self.size]
             if seg is None:
                 return False
             seg.acked = True
-            while self.base < self.next:
+            
+            while not inWindow(self.next, self.base, 1): # as long as next is ahead of base by a forward distance of 1
                 s = self.slots[self.base % self.size]
                 if s is None or not s.acked:
                     break
@@ -407,9 +414,7 @@ class RdtBuffer:
     def setTimer(self, index, time):
         """Set the timer at for the segment at `index` to `time`"""
         with self.cv:
-            if not self.base <= index < self.next:
-                return
-            seg = self.slots[index % self.size]
+            seg = self.getWrap(index)
             if seg is None:
                 return
             seg.deadline = time
@@ -417,9 +422,7 @@ class RdtBuffer:
     def getTimer(self, index):
         """Get the timer at for the segment at `index`"""
         with self.cv:
-            if not self.base <= index < self.next:
-                return False
-            seg = self.slots[index % self.size]
+            seg = self.getWrap(index)
             if seg is None:
                 return False
             return seg.deadline

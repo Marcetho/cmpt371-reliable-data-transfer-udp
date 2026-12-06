@@ -153,12 +153,15 @@ class Sender:
             return
         
         if self.protocol == "sr":                           # for Selective Repeat
+            if ack not in self.unAcked:                     # if a duplicate ack, ignore
+                return
+            
             self.buf.markAcked(ack)                         # ACK only the received segment, and if ack is current base, advance base to lowest unACKed index
                                                             # ACKed segments are cleared from the buffer, therby stopping their timers
             with self.lock:
-                self.unAcked.remove(ack)                    # stop tracking this seq number timer
+                self.unAcked.remove(ack)                # stop tracking this seq number timer
 
-        else:                                               # for Go-Back-N
+        elif self.protocol == "gbn":                                               # for Go-Back-N
             for i in range(base, ack + 1):                  # flag all the segments as ACKed from base up to the latest ACK
                 self.buf.markAcked(i)                       # afterwards, base is ackNum + 1
 
@@ -172,11 +175,16 @@ class Sender:
     def _checkTimer(self):
         now = time.monotonic()
         if self.protocol == "sr":                           # for selective repeat
+            retransmissions = []                            # store a list of segments to retransmit
             with self.lock:                                 # use lock to get access to retries, and unAcked
                 for i in self.unAcked:                      # check the timers of each unAcked segment                           
+                    seg = self.buf.getWrap(i)
+                    if (seg is None):
+                        continue
                     deadline = self.buf.getTimer(i)
-                    seg = self.buf.get(i)
-                    if deadline is not None and seg is not None and (now >= deadline):       # for any expired timers
+                    if (deadline is None):
+                        continue
+                    if now >= deadline:       # for any expired timers
                         self.buf.setTimer(i, now + config.RTO_INIT) # restart individual timers
                         self.retries += 1                           # one more timeout in a row
                         giveUp = self.retries > self.MAX_RETRIES
@@ -188,10 +196,11 @@ class Sender:
                         base = self.buf.base
                         end = base + self.buf.outstanding()
                         segment.traceTimeout(segment.mask(i), base, end) # report timeout
+                        retransmissions.append(seg)                      # add all timedout segments to retransmission list
+            for re in retransmissions:     
+                self._transmit(re)                                  # resend only the timedout unacked segments
 
-                        self._transmit(seg)                 # resend only the timedout unacked segments
-
-        else:                                               # for go-back-N
+        elif self.protocol == "gbn":                                               # for go-back-N
             with self.lock:
                 if self.deadline is None or now < self.deadline:
                     return
@@ -243,7 +252,7 @@ class Sender:
                 self.buf.setTimer(seg.seqNum, now + config.RTO_INIT)    # set individual timer 
                 self.unAcked.append(seg.seqNum)                         # track this transmission as a new unAcked in-flight segment
                 
-            else:                                           # go-back-N
+            elif self.protocol == "gbn":                                           # go-back-N
                 if self.deadline is None:                                # if the window was previously empty (no active timer), start one
                     self.deadline = time.monotonic() + config.RTO_INIT
             
@@ -271,7 +280,7 @@ class Sender:
                 now = time.monotonic()    
                 self.buf.setTimer(fin.seqNum, now + config.RTO_INIT)    # set individual timer 
                 self.unAcked.append(fin.seqNum) 
-            else:
+            elif self.protocol == "gbn":
                 self.deadline = time.monotonic() + config.RTO_INIT   
 
         while self.buf.outstanding() > 0:               # wait for FIN|ACK
