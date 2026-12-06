@@ -427,6 +427,11 @@ class RdtBuffer:
                 return False
             return seg.deadline
 
+    def trueBase(self):
+            """Get the true, unwrapped base value"""
+            with self.cv:
+                return self.base
+
 
 # ============================================================================
 # GIVEN - do not modify anything below this line.

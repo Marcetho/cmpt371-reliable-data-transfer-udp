@@ -106,7 +106,7 @@ class Sender:
             return min(self.window, self.buf.limit)
 
     def _transmit(self, seg):
-        base = self.buf.base
+        base = self.buf.trueBase()
         self.sock.sendto(seg.pack(), self.channelAddr)
         segment.traceSend(seg, base, base + self.buf.outstanding(), self._win())
 
@@ -138,12 +138,12 @@ class Sender:
         with self.lock:
             self.retries = 0                            # receiver is alive
 
-        base = self.buf.base                            # get index of send window base, and number of in-flight segments
+        base = self.buf.trueBase()                      # get index of send window base, and number of in-flight segments
         outstanding = self.buf.outstanding()
         ack = seg.ackNum
         inWin =  False
 
-        if (segment.inWindow(ack, base, outstanding)): # if latest ACK is inside the window
+        if (segment.inWindow(ack, base, self._win())): # if latest ACK is inside the window
             inWin = True
             self.buf.setLimit(min(self.window, seg.rcvWin)) # update send window based on each ACK's advertised receive window
         
@@ -161,9 +161,12 @@ class Sender:
             with self.lock:
                 self.unAcked.remove(ack)                # stop tracking this seq number timer
 
-        elif self.protocol == "gbn":                                               # for Go-Back-N
-            for i in range(base, ack + 1):                  # flag all the segments as ACKed from base up to the latest ACK
-                self.buf.markAcked(i)                       # afterwards, base is ackNum + 1
+        elif self.protocol == "gbn":                        # for Go-Back-N
+            i = segment.mask(base)                          # flag all the segments (i) as ACKed from base up to the latest ACK
+            stop = segment.mask(ack)                    
+            while i != stop:
+                self.buf.markAcked(i)                       # afterwards, base is 1 position forward of the ackNum
+                i = segment.mask(i+1)
 
             with self.lock:
                 if self.buf.outstanding() > 0:              # if there are still in-flight packets, restart the timer for oldest segment        
@@ -193,7 +196,7 @@ class Sender:
                             self.running = False                        # stop network thread
                             self.buf.close()                            # wake up send() / close()
                             return
-                        base = self.buf.base
+                        base = self.buf.trueBase()
                         end = base + self.buf.outstanding()
                         segment.traceTimeout(segment.mask(i), base, end) # report timeout
                         retransmissions.append(seg)                      # add all timedout segments to retransmission list
@@ -212,11 +215,11 @@ class Sender:
                 self.running = False                        # stop network thread
                 self.buf.close()                            # wake up send() / close()
                 return
-            base = self.buf.base
+            base = self.buf.trueBase()
             end = base + self.buf.outstanding()
             segment.traceTimeout(segment.mask(base), base, end)
             for i in range(base, end):                      # resend [base, next)
-                seg = self.buf.get(i)
+                seg = self.buf.getWrap(i)
                 if seg is not None:
                     self._transmit(seg)
         
