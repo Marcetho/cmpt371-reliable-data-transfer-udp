@@ -178,7 +178,9 @@ def windowLimit(protocol):
     and the other needs half of it. Work out which, and why, before you write
     this: the reason is a question you will be asked.
     """
-    raise NotImplementedError
+    if protocol == "sr":
+        return space() // 2      # SR: half the space
+    return space() - 1           # GBN: one short of the space
 
 
 # --- GIVEN WINDOW CHECK - do not modify ---
@@ -315,6 +317,12 @@ class RdtBuffer:
 
     # --- END GIVEN BUFFER METHODS ---
 
+    def getWrap(self, index):
+        """The segment held at that logical index, or None. Like get(), but accounts for sequence number wraparound."""
+        with self.cv:
+            if not inWindow(index, self.base, self.size):
+                return None
+            return self.slots[index % self.size]
 
     def getNext(self, timeout=None):
         """Remove and return the segment at `base`, blocking until there is one.
@@ -328,9 +336,9 @@ class RdtBuffer:
         it, notify_all, release.
         """
         with self.cv: # Acquire lock, once available
-            # Wait for there to be some segment in base until timeout expires, or if buffer is closed
-            hasBase = self.cv.wait_for(lambda: self.next - self.base > 0 or self.closed, timeout)
-            if not hasBase or self.closed:
+            ready = lambda: self.slots[self.base % self.size] is not None   # base slot has data
+            self.cv.wait_for(lambda: ready() or self.closed, timeout)
+            if not ready():                         # closed or timed out, nothing to read
                 return None
             seg = self.slots[self.base % self.size] # get the segment at base
             self.slots[self.base % self.size] = None # remove segment at base
@@ -387,13 +395,14 @@ class RdtBuffer:
         thread that has been blocked in putNext.
         """
         with self.cv:
-            if not self.base <= index < self.next:
+            if not inWindow(index, self.base, self.size):
                 return False
             seg = self.slots[index % self.size]
             if seg is None:
                 return False
             seg.acked = True
-            while self.base < self.next:
+            
+            while not inWindow(self.next, self.base, 1): # as long as next is ahead of base by a forward distance of 1
                 s = self.slots[self.base % self.size]
                 if s is None or not s.acked:
                     break
@@ -401,6 +410,27 @@ class RdtBuffer:
                 self.base += 1
             self.cv.notify_all()
             return True
+        
+    def setTimer(self, index, time):
+        """Set the timer at for the segment at `index` to `time`"""
+        with self.cv:
+            seg = self.getWrap(index)
+            if seg is None:
+                return
+            seg.deadline = time
+
+    def getTimer(self, index):
+        """Get the timer at for the segment at `index`"""
+        with self.cv:
+            seg = self.getWrap(index)
+            if seg is None:
+                return False
+            return seg.deadline
+
+    def trueBase(self):
+            """Get the true, unwrapped base value"""
+            with self.cv:
+                return self.base
 
 
 # ============================================================================
