@@ -141,16 +141,12 @@ class Sender:
         base = self.buf.trueBase()                      # get index of send window base, and number of in-flight segments
         outstanding = self.buf.outstanding()
         ack = seg.ackNum
-        inWin =  False
-
-        if (segment.inWindow(ack, base, self._win())): # if latest ACK is inside the window
-            inWin = True
+        if (segment.inWindow(ack, base, outstanding)): # if latest ACK is inside the window
             self.buf.setLimit(min(self.window, seg.rcvWin)) # update send window based on each ACK's advertised receive window
-        
-        segment.traceRecv(seg, base, base + outstanding, self._win()) # report received ACK to trace
-        
-        if not inWin: # ignore out-of-window acks
-            return
+            segment.traceRecv(seg, base, base + outstanding, self._win()) # report received ACK to trace
+        else:
+            segment.traceRecv(seg, base, base + outstanding, self._win()) # report received ACK to trace
+            return # ignore duplicate ACKs
         
         if self.protocol == "sr":                           # for Selective Repeat
             if ack not in self.unAcked:                     # if a duplicate ack, ignore
@@ -163,7 +159,7 @@ class Sender:
 
         elif self.protocol == "gbn":                        # for Go-Back-N
             i = segment.mask(base)                          # flag all the segments (i) as ACKed from base up to the latest ACK
-            stop = segment.mask(ack)                    
+            stop = segment.mask(ack + 1)                    
             while i != stop:
                 self.buf.markAcked(i)                       # afterwards, base is 1 position forward of the ackNum
                 i = segment.mask(i+1)
@@ -218,11 +214,14 @@ class Sender:
             base = self.buf.trueBase()
             end = base + self.buf.outstanding()
             segment.traceTimeout(segment.mask(base), base, end)
-            for i in range(base, end):                      # resend [base, next)
+
+            i = segment.mask(base)                          # resend [base, next)
+            stop = segment.mask(end+1)                    
+            while i != stop:
                 seg = self.buf.getWrap(i)
                 if seg is not None:
-                    self._transmit(seg)
-        
+                    self._transmit(seg)                      
+                i = segment.mask(i+1)
 
     def send(self, payload):
         """Hand one segment's worth of data to the protocol.
